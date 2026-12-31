@@ -64,128 +64,77 @@ class EGCL(MessagePassing):
         return {'node_update': node_update, 'coord_update': coord_update}
 
 class HierarchicalGraphProcessor(nn.Module):
-   
-    def __init__(self, 
-                 hidden_dim: int = 256,
-                 atomic_dim: int = 37,  
-                 residue_dim: int = 2560,  
-                 motif_dim: int = 2560,
-                 num_egcl_layers: int = 3):
+    """Hierarchical graph encoder with optional attention export."""
+    def __init__(self, hidden_dim=256, atomic_dim=37, residue_dim=2560, motif_dim=2560, num_egcl_layers=3, num_heads=8):
         super().__init__()
-        
-        self.hidden_dim = hidden_dim
-        
-        self.atomic_proj = nn.Linear(atomic_dim, hidden_dim)
-        self.residue_proj = nn.Linear(residue_dim, hidden_dim)
-        self.motif_proj = nn.Linear(motif_dim, hidden_dim)
-        
-        self.atomic_layers = nn.ModuleList([
-            EGCL(hidden_dim, edge_dim=1) for _ in range(num_egcl_layers)
-        ])
-        
-        self.residue_layers = nn.ModuleList([
-            EGCL(hidden_dim, edge_dim=1) for _ in range(num_egcl_layers)
-        ])
-        
-        self.motif_layers = nn.ModuleList([
-            EGCL(hidden_dim, edge_dim=1) for _ in range(num_egcl_layers)
-        ])
-       
-        self.atom_to_residue_attn = nn.MultiheadAttention(hidden_dim, num_heads=8, batch_first=True)
-        self.residue_to_motif_attn = nn.MultiheadAttention(hidden_dim, num_heads=8, batch_first=True)
-       
-        self.atom_pool = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.SiLU(),
-            nn.Linear(hidden_dim, hidden_dim)
-        )
-        
-        self.residue_pool = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.SiLU(),
-            nn.Linear(hidden_dim, hidden_dim)
-        )
-        
-        self.motif_pool = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.SiLU(),
-            nn.Linear(hidden_dim, hidden_dim)
-        )
-        
-    @staticmethod
-    def _graph_mapping(graph, batch_size, device):
-        if graph is None:
-            return None, None
-        batch = graph.batch if hasattr(graph, 'batch') else torch.zeros(graph.x.size(0), dtype=torch.long, device=device)
-        if hasattr(graph, 'original_graph_indices'):
-            mapping = graph.original_graph_indices.to(device=device, dtype=torch.long)
-        else:
-            count = int(batch.max().item()) + 1 if batch.numel() else 0
-            if count != batch_size:
-                raise ValueError("Optional graphs are missing from a batch. Use aligned_collate_fn in cross_validate.py (or supply original_graph_indices).")
-            mapping = torch.arange(batch_size, device=device)
-        if mapping.numel() and (mapping.min() < 0 or mapping.max() >= batch_size):
-            raise ValueError("Graph-to-protein mapping is out of range")
-        if mapping.unique().numel() != mapping.numel():
-            raise ValueError("Duplicate graph-to-protein indices")
-        return batch, mapping
+        self.hidden_dim=hidden_dim
+        self.atomic_proj=nn.Linear(atomic_dim,hidden_dim)
+        self.residue_proj=nn.Linear(residue_dim,hidden_dim)
+        self.motif_proj=nn.Linear(motif_dim,hidden_dim)
+        self.atomic_layers=nn.ModuleList([EGCL(hidden_dim) for _ in range(num_egcl_layers)])
+        self.residue_layers=nn.ModuleList([EGCL(hidden_dim) for _ in range(num_egcl_layers)])
+        self.motif_layers=nn.ModuleList([EGCL(hidden_dim) for _ in range(num_egcl_layers)])
+        self.atom_to_residue_attn=nn.MultiheadAttention(hidden_dim,num_heads,batch_first=True)
+        self.residue_to_motif_attn=nn.MultiheadAttention(hidden_dim,num_heads,batch_first=True)
+    
+        self.sse_interaction_attn=nn.MultiheadAttention(hidden_dim,num_heads,batch_first=True)
+        self.sse_norm=nn.LayerNorm(hidden_dim)
+        self.atom_pool=nn.Sequential(nn.Linear(hidden_dim,hidden_dim),nn.SiLU(),nn.Linear(hidden_dim,hidden_dim))
+        self.residue_pool=nn.Sequential(nn.Linear(hidden_dim,hidden_dim),nn.SiLU(),nn.Linear(hidden_dim,hidden_dim))
+        self.motif_pool=nn.Sequential(nn.Linear(hidden_dim,hidden_dim),nn.SiLU(),nn.Linear(hidden_dim,hidden_dim))
 
-    def forward(self, atomic_graph, residue_graph, motif_graph):
-        if residue_graph is None:
-            raise ValueError("Residue graphs are required for every protein")
-        x_r = self.residue_proj(residue_graph.x)
-        pos_r = residue_graph.pos
-        batch_r = residue_graph.batch if hasattr(residue_graph, 'batch') else torch.zeros(x_r.size(0), dtype=torch.long, device=x_r.device)
-        batch_size = int(residue_graph.num_graphs) if hasattr(residue_graph, 'num_graphs') else 1
-        if batch_size < 1:
-            raise ValueError("Empty residue graph batch")
-        if hasattr(residue_graph, 'original_graph_indices'):
-            expected = torch.arange(batch_size, device=x_r.device)
-            if not torch.equal(residue_graph.original_graph_indices.to(x_r.device), expected):
-                raise ValueError("Residue graphs must occur in original protein order")
-        atomic_feats = x_r.new_zeros(batch_size, self.hidden_dim)
-        motif_feats = x_r.new_zeros(batch_size, self.hidden_dim)
+    @staticmethod
+    def _graph_mapping(graph,batch_size,device):
+        if graph is None: return None,None
+        batch=graph.batch if hasattr(graph,'batch') else torch.zeros(graph.x.size(0),dtype=torch.long,device=device)
+        mapping=graph.original_graph_indices.to(device=device,dtype=torch.long) if hasattr(graph,'original_graph_indices') else torch.arange(batch_size,device=device)
+        if mapping.numel() and (mapping.min()<0 or mapping.max()>=batch_size): raise ValueError('Graph-to-protein mapping out of range')
+        if mapping.unique().numel()!=mapping.numel(): raise ValueError('Duplicate graph-to-protein indices')
+        if not hasattr(graph,'original_graph_indices') and batch.numel() and int(batch.max())+1!=batch_size: raise ValueError('Optional graph batch is not aligned with residue graphs')
+        return batch,mapping
+
+    def forward(self,atomic_graph,residue_graph,motif_graph,return_attention=False):
+        if residue_graph is None: raise ValueError('Residue graphs are required')
+        x_r=self.residue_proj(residue_graph.x); pos_r=residue_graph.pos
+        batch_r=residue_graph.batch if hasattr(residue_graph,'batch') else torch.zeros(x_r.size(0),dtype=torch.long,device=x_r.device)
+        batch_size=int(residue_graph.num_graphs) if hasattr(residue_graph,'num_graphs') else 1
+        if hasattr(residue_graph,'original_graph_indices') and not torch.equal(residue_graph.original_graph_indices.to(x_r.device),torch.arange(batch_size,device=x_r.device)):
+            raise ValueError('Residue graph order must match protein batch order')
+        details={'atom_to_residue':{},'residue_to_motif':{},'sse_interaction':{}}
+        atom_feats=x_r.new_zeros(batch_size,self.hidden_dim); motif_feats=x_r.new_zeros(batch_size,self.hidden_dim)
         if atomic_graph is not None:
-            batch_a, mapping_a = self._graph_mapping(atomic_graph, batch_size, x_r.device)
-            x_a = self.atomic_proj(atomic_graph.x)
-            pos_a = atomic_graph.pos
-            for layer in self.atomic_layers:
-                x_a, pos_a = layer(x_a, pos_a, atomic_graph.edge_index, atomic_graph.edge_attr)
-            pooled_a = global_mean_pool(x_a, batch_a, size=len(mapping_a))
-            atomic_feats = atomic_feats.index_copy(0, mapping_a, self.atom_pool(pooled_a))
-           
-            for local_id, original_id in enumerate(mapping_a.tolist()):
-                r_idx = (batch_r == original_id).nonzero(as_tuple=True)[0]
-                a_idx = (batch_a == local_id).nonzero(as_tuple=True)[0]
-                if r_idx.numel() == 0 or a_idx.numel() == 0:
-                    continue
-                nearest = torch.cdist(pos_r[r_idx], pos_a[a_idx]).argmin(dim=1)
-                atom_keys = x_a[a_idx[nearest]]
-                attended, _ = self.atom_to_residue_attn(
-                    x_r[r_idx].unsqueeze(0), atom_keys.unsqueeze(0), atom_keys.unsqueeze(0),
-                    need_weights=False)
-                x_r = x_r.index_add(0, r_idx, attended.squeeze(0))
-        for layer in self.residue_layers:
-            x_r, pos_r = layer(x_r, pos_r, residue_graph.edge_index, residue_graph.edge_attr)
-        residue_feats = self.residue_pool(global_mean_pool(x_r, batch_r, size=batch_size))
+            batch_a,map_a=self._graph_mapping(atomic_graph,batch_size,x_r.device)
+            x_a= self.atomic_proj(atomic_graph.x); pos_a=atomic_graph.pos
+            for layer in self.atomic_layers: x_a,pos_a=layer(x_a,pos_a,atomic_graph.edge_index,atomic_graph.edge_attr)
+            atom_feats=atom_feats.index_copy(0,map_a,self.atom_pool(global_mean_pool(x_a,batch_a,size=len(map_a))))
+            for local,original in enumerate(map_a.tolist()):
+                ri=(batch_r==original).nonzero(as_tuple=True)[0]; ai=(batch_a==local).nonzero(as_tuple=True)[0]
+                if not ri.numel() or not ai.numel(): continue
+                msg,w=self.atom_to_residue_attn(x_r[ri].unsqueeze(0),x_a[ai].unsqueeze(0),x_a[ai].unsqueeze(0),need_weights=return_attention,average_attn_weights=False)
+                x_r=x_r.index_add(0,ri,msg.squeeze(0))
+                if return_attention: details['atom_to_residue'][int(original)]={'weights':w.squeeze(0).detach().cpu(),'residue_node_indices':ri.cpu(),'atom_node_indices':ai.cpu()}
+        for layer in self.residue_layers: x_r,pos_r=layer(x_r,pos_r,residue_graph.edge_index,residue_graph.edge_attr)
+        residue_feats=self.residue_pool(global_mean_pool(x_r,batch_r,size=batch_size))
         if motif_graph is not None:
-            batch_s, mapping_s = self._graph_mapping(motif_graph, batch_size, x_r.device)
-            x_s = self.motif_proj(motif_graph.x)
-            pos_s = motif_graph.pos
-            for local_id, original_id in enumerate(mapping_s.tolist()):
-                r_idx = (batch_r == original_id).nonzero(as_tuple=True)[0]
-                s_idx = (batch_s == local_id).nonzero(as_tuple=True)[0]
-                if r_idx.numel() == 0 or s_idx.numel() == 0:
-                    continue
-                attended, _ = self.residue_to_motif_attn(
-                    x_s[s_idx].unsqueeze(0), x_r[r_idx].unsqueeze(0), x_r[r_idx].unsqueeze(0),
-                    need_weights=False)
-                x_s = x_s.index_add(0, s_idx, attended.squeeze(0))
-            for layer in self.motif_layers:
-                x_s, pos_s = layer(x_s, pos_s, motif_graph.edge_index, motif_graph.edge_attr)
-            pooled_s = global_mean_pool(x_s, batch_s, size=len(mapping_s))
-            motif_feats = motif_feats.index_copy(0, mapping_s, self.motif_pool(pooled_s))
-        return residue_feats + atomic_feats + motif_feats
+            batch_s,map_s=self._graph_mapping(motif_graph,batch_size,x_r.device)
+            x_s=self.motif_proj(motif_graph.x); pos_s=motif_graph.pos
+            for local,original in enumerate(map_s.tolist()):
+                ri=(batch_r==original).nonzero(as_tuple=True)[0]; si=(batch_s==local).nonzero(as_tuple=True)[0]
+                if not ri.numel() or not si.numel(): continue
+                msg,w=self.residue_to_motif_attn(x_s[si].unsqueeze(0),x_r[ri].unsqueeze(0),x_r[ri].unsqueeze(0),need_weights=return_attention,average_attn_weights=False)
+                x_s=x_s.index_add(0,si,msg.squeeze(0))
+                if return_attention: details['residue_to_motif'][int(original)]={'weights':w.squeeze(0).detach().cpu(),'motif_node_indices':si.cpu(),'residue_node_indices':ri.cpu()}
+            for local,original in enumerate(map_s.tolist()):
+                si=(batch_s==local).nonzero(as_tuple=True)[0]
+                if not si.numel(): continue
+                z=x_s[si].unsqueeze(0)
+                msg,w=self.sse_interaction_attn(z,z,z,need_weights=return_attention,average_attn_weights=False)
+                x_s=x_s.index_copy(0,si,self.sse_norm(x_s[si]+msg.squeeze(0)))
+                if return_attention: details['sse_interaction'][int(original)]={'weights':w.squeeze(0).detach().cpu(),'motif_node_indices':si.cpu()}
+            for layer in self.motif_layers: x_s,pos_s=layer(x_s,pos_s,motif_graph.edge_index,motif_graph.edge_attr)
+            motif_feats=motif_feats.index_copy(0,map_s,self.motif_pool(global_mean_pool(x_s,batch_s,size=len(map_s))))
+        result=residue_feats+atom_feats+motif_feats
+        return (result,details) if return_attention else result
 
 class BindingSiteAwareSeqModel(nn.Module):
     
@@ -449,13 +398,17 @@ class DeepNABindMM(nn.Module):
                 residue_graph: Dict,
                 motif_graph: Optional[Dict],
                 seq_embeddings: torch.Tensor,
-                seq_lengths: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                seq_lengths: Optional[torch.Tensor] = None, return_attention: bool = False):
        
         seq_feats, seq_residue_feats, binding_logits, binding_probs = self.seq_processor(
             seq_embeddings, seq_lengths
         )
         
-        struct_feats = self.graph_processor(atomic_graph, residue_graph, motif_graph)
+        graph_result = self.graph_processor(atomic_graph, residue_graph, motif_graph, return_attention=return_attention)
+        if return_attention:
+            struct_feats, attention_details = graph_result
+        else:
+            struct_feats = graph_result
         
         fused_feats = self.fusion(seq_feats, struct_feats)
         
@@ -467,7 +420,8 @@ class DeepNABindMM(nn.Module):
         if logits.dim() > 2:
             logits = logits.mean(dim=1)
         
-        return logits, seq_feats, seq_residue_feats, struct_feats, binding_logits, binding_probs
+        outputs = (logits, seq_feats, seq_residue_feats, struct_feats, binding_logits, binding_probs)
+        return outputs + (attention_details,) if return_attention else outputs
     
     def compute_loss(self,
                     logits: torch.Tensor,
@@ -502,7 +456,7 @@ class DeepNABindMM(nn.Module):
             valid_labels = binding_labels[binding_mask]
             
             if valid_logits.numel() == 0:
-                losses['bind'] = torch.tensor(0.0, device=logits.device)
+                losses['bind'] = binding_logits.sum() * 0.0
             else:
                
                 n_pos = valid_labels.sum()
@@ -517,7 +471,11 @@ class DeepNABindMM(nn.Module):
                         valid_logits, valid_labels
                     )
         else:
-            losses['bind'] = torch.tensor(0.0, device=logits.device)
+            losses['bind'] = (
+                binding_logits.sum() * 0.0
+                if binding_logits is not None
+                else logits.sum() * 0.0
+            )
         
         seq_feats_norm = F.normalize(
             seq_feats,

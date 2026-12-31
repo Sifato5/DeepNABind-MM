@@ -37,6 +37,12 @@ def safe(x):
     return x
 
 
+def count_binding_labels(root, protein_ids):
+    label_dir = root / "binding_labels"
+    labelled = sum((label_dir / f"{pid}.npy").is_file() for pid in protein_ids)
+    return int(labelled), int(len(protein_ids) - labelled)
+
+
 def read_dataset_index(root):
     with open(root / "shard_manifest.json", encoding="utf-8") as f:
         manifest = json.load(f)
@@ -324,23 +330,36 @@ def main():
             stratify=outer_train_labels,
         )
 
+        inner_train_ids = [ids[i] for i in inner_train_idx]
+        inner_val_ids = [ids[i] for i in inner_val_idx]
+        outer_test_ids = [ids[i] for i in outer_test_idx]
+
         train_ds = ShardedNABPDataset(
-            str(root),
-            [ids[i] for i in inner_train_idx],
-            manifest,
-            return_binding_labels=True,
+            str(root), inner_train_ids, manifest, return_binding_labels=True
         )
         inner_val_ds = ShardedNABPDataset(
-            str(root),
-            [ids[i] for i in inner_val_idx],
-            manifest,
-            return_binding_labels=True,
+            str(root), inner_val_ids, manifest, return_binding_labels=True
         )
         outer_test_ds = ShardedNABPDataset(
-            str(root),
-            [ids[i] for i in outer_test_idx],
-            manifest,
-            return_binding_labels=True,
+            str(root), outer_test_ids, manifest, return_binding_labels=True
+        )
+
+        train_binding_labelled, train_binding_unlabelled = count_binding_labels(
+            root, inner_train_ids
+        )
+        inner_val_binding_labelled, inner_val_binding_unlabelled = count_binding_labels(
+            root, inner_val_ids
+        )
+        test_binding_labelled, test_binding_unlabelled = count_binding_labels(
+            root, outer_test_ids
+        )
+
+        print(
+            f"Binding-site annotations - train: {train_binding_labelled} labelled, "
+            f"{train_binding_unlabelled} unlabelled; inner validation: "
+            f"{inner_val_binding_labelled} labelled, {inner_val_binding_unlabelled} "
+            f"unlabelled; outer test: {test_binding_labelled} labelled, "
+            f"{test_binding_unlabelled} unlabelled"
         )
 
         pin_memory = a.device.startswith("cuda")
@@ -416,6 +435,12 @@ def main():
                 "n_train_proteins": len(inner_train_idx),
                 "n_earlystop_proteins": len(inner_val_idx),
                 "n_validation_proteins": len(outer_test_idx),
+                "n_train_binding_labelled": train_binding_labelled,
+                "n_train_binding_unlabelled": train_binding_unlabelled,
+                "n_earlystop_binding_labelled": inner_val_binding_labelled,
+                "n_earlystop_binding_unlabelled": inner_val_binding_unlabelled,
+                "n_validation_binding_labelled": test_binding_labelled,
+                "n_validation_binding_unlabelled": test_binding_unlabelled,
             }
         )
         rows.append(metrics)
@@ -447,6 +472,11 @@ def main():
             "classification_AUROC": "macro one-vs-rest",
             "binding_threshold": 0.5,
             "binding_padding": "excluded using binding_mask",
+            "binding_supervision": (
+                "binding-site loss and metrics use only proteins with available "
+                "residue-level labels; unlabelled proteins remain in classification "
+                "and contrastive learning"
+            ),
             "folding": "StratifiedKFold at protein level",
             "selection": (
                 "early stopping and checkpoint selection use an inner "

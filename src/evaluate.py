@@ -22,17 +22,29 @@ class TestSetEvaluator:
     def __init__(self, model_path: str, device: str = 'cuda'):
         self.device = device
         
-        checkpoint = torch.load(model_path, map_location=device)
-        
+        self.device = torch.device(device)
+        try:
+            checkpoint = torch.load(
+                model_path,
+                map_location=self.device,
+                weights_only=False
+            )
+        except TypeError:
+            checkpoint = torch.load(
+                model_path,
+                map_location=self.device
+            )
+
         model_config = checkpoint.get('model_config', {})
         self.model = DeepNABindMM(
             hidden_dim=model_config.get('hidden_dim', 512),
-            num_classes=3,
-            esm_dim=2560,
-            dropout=0.3
+            num_classes=model_config.get('num_classes', 3),
+            esm_dim=model_config.get('esm_dim', 2560),
+            dropout=model_config.get('dropout', 0.3),
+            temperature=model_config.get('temperature', 0.07)
         )
-        self.model.load_state_dict(checkpoint['model_state_dict'])
-        self.model = self.model.to(device)
+        self.model.load_state_dict(checkpoint['model_state_dict'], strict=True)
+        self.model = self.model.to(self.device)
         self.model.eval()
         
         print(f" Model loaded from {model_path}")
@@ -62,7 +74,17 @@ class TestSetEvaluator:
             if not graph_file.exists():
                 continue
             
-            graph_data = torch.load(graph_file, map_location=self.device)
+            try:
+                graph_data = torch.load(
+                    graph_file,
+                    map_location='cpu',
+                    weights_only=False
+                )
+            except TypeError:
+                graph_data = torch.load(
+                    graph_file,
+                    map_location='cpu'
+                )
             
             with torch.no_grad():
                 logits = self._run_inference(graph_data)
@@ -99,36 +121,91 @@ class TestSetEvaluator:
         return metrics
     
     def _run_inference(self, graph_data: dict) -> torch.Tensor:
-        
+
+        if not isinstance(graph_data, dict):
+            raise TypeError("Each test graph file must contain a graph dictionary.")
+
         atomic_graph = graph_data.get('atomic')
         residue_graph = graph_data.get('residue')
         motif_graph = graph_data.get('motif')
-        seq_embedding = residue_graph.x.unsqueeze(0) 
-        seq_length = torch.tensor([len(seq_embedding[0])])
-        
+
+        if residue_graph is None or not hasattr(residue_graph, 'x'):
+            raise ValueError("A valid residue graph with node features is required.")
+
+        seq_embedding = residue_graph.x
+
+        if seq_embedding.ndim != 2:
+            raise ValueError(
+                f"Expected residue features with shape [L, D], received {tuple(seq_embedding.shape)}"
+            )
+
+        if seq_embedding.shape[0] == 0:
+            raise ValueError("The residue graph contains no residue nodes.")
+
+        if seq_embedding.shape[1] != self.model.graph_processor.residue_proj.in_features:
+            raise ValueError(
+                f"Residue feature dimension mismatch: expected "
+                f"{self.model.graph_processor.residue_proj.in_features}, "
+                f"received {seq_embedding.shape[1]}"
+            )
+
+        if not hasattr(residue_graph, 'pos') or residue_graph.pos.shape[0] != seq_embedding.shape[0]:
+            raise ValueError("Residue feature and coordinate counts do not match.")
+
+        if hasattr(residue_graph, 'edge_index') and residue_graph.edge_index.numel() > 0:
+            if int(residue_graph.edge_index.max()) >= seq_embedding.shape[0]:
+                raise ValueError("Residue graph contains an edge index outside the residue-node range.")
+
+        seq_length = torch.tensor([seq_embedding.shape[0]], dtype=torch.long)
+        seq_embedding = seq_embedding.unsqueeze(0)
+
         if atomic_graph is not None:
-            atomic_graph.batch = torch.zeros(len(atomic_graph.x), dtype=torch.long, device=self.device)
-        
-        residue_graph.batch = torch.zeros(len(residue_graph.x), dtype=torch.long, device=self.device)
-        
+            if not hasattr(atomic_graph, 'x') or not hasattr(atomic_graph, 'pos'):
+                raise ValueError("The atomic graph is missing node features or coordinates.")
+            if atomic_graph.x.shape[0] != atomic_graph.pos.shape[0]:
+                raise ValueError("Atomic feature and coordinate counts do not match.")
+            atomic_graph.batch = torch.zeros(
+                atomic_graph.x.shape[0], dtype=torch.long
+            )
+
+        residue_graph.batch = torch.zeros(
+            residue_graph.x.shape[0], dtype=torch.long
+        )
+
         if motif_graph is not None:
-            motif_graph.batch = torch.zeros(len(motif_graph.x), dtype=torch.long, device=self.device)
-        
+            if not hasattr(motif_graph, 'x') or not hasattr(motif_graph, 'pos'):
+                raise ValueError("The motif graph is missing node features or coordinates.")
+            if motif_graph.x.shape[0] != motif_graph.pos.shape[0]:
+                raise ValueError("Motif feature and coordinate counts do not match.")
+            motif_graph.batch = torch.zeros(
+                motif_graph.x.shape[0], dtype=torch.long
+            )
+
         seq_embedding = seq_embedding.to(self.device)
         seq_length = seq_length.to(self.device)
         residue_graph = residue_graph.to(self.device)
-        
+
         if atomic_graph is not None:
             atomic_graph = atomic_graph.to(self.device)
         if motif_graph is not None:
             motif_graph = motif_graph.to(self.device)
-        
-        logits, _, _, _, _, _ = self.model(
-            atomic_graph, residue_graph, motif_graph, seq_embedding, seq_length
+
+        outputs = self.model(
+            atomic_graph,
+            residue_graph,
+            motif_graph,
+            seq_embedding,
+            seq_length
         )
-        
-        return logits[0]  
-    
+
+        logits = outputs[0]
+        if logits.ndim != 2 or logits.shape != (1, self.model.num_classes):
+            raise ValueError(
+                f"Unexpected classification-logit shape: {tuple(logits.shape)}"
+            )
+
+        return logits[0]
+
     def _compute_metrics(self, y_true, y_pred, y_proba):
         
         precision, recall, f1, support = precision_recall_fscore_support(

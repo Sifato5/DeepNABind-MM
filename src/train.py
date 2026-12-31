@@ -93,30 +93,57 @@ class ShardedNABPDataset(Dataset):
         
         if self.return_binding_labels:
             binding_label_dir = self.data_dir / 'binding_labels'
+            binding_mask_dir = self.data_dir / 'binding_masks'
             label_path = binding_label_dir / f"{protein_id}.npy"
-            
-            if not label_path.exists():
-                raise FileNotFoundError(
-                    f"Binding labels not found for {protein_id}: {label_path}\n"
-                    "Create binding_labels/<UniProt_ID>.npy before training."
-                )
-            
-            binding_labels = torch.tensor(
-                np.load(label_path), dtype=torch.float32
-            ).view(-1)
-            
-            if len(binding_labels) != len(seq_embedding):
-                raise ValueError(
-                    f"Binding-label length mismatch for {protein_id}: "
-                    f"labels={len(binding_labels)}, sequence={len(seq_embedding)}"
-                )
-            
-            if not torch.all((binding_labels == 0) | (binding_labels == 1)):
-                raise ValueError(
-                    f"Binding labels for {protein_id} must contain only 0/1 values."
-                )
+            mask_path = binding_mask_dir / f"{protein_id}.npy"
+
+            if label_path.exists():
+                if not mask_path.exists():
+                    raise FileNotFoundError(
+                        f"Residue-validity mask is missing for annotated protein {protein_id}: "
+                        f"expected {mask_path}. Generate binding_masks before training."
+                    )
+
+                binding_labels = torch.tensor(
+                    np.load(label_path), dtype=torch.float32
+                ).view(-1)
+                binding_mask = torch.tensor(
+                    np.load(mask_path), dtype=torch.bool
+                ).view(-1)
+
+                if len(binding_labels) != len(seq_embedding):
+                    raise ValueError(
+                        f"Binding-label length mismatch for {protein_id}: "
+                        f"labels={len(binding_labels)}, sequence={len(seq_embedding)}"
+                    )
+                if len(binding_mask) != len(seq_embedding):
+                    raise ValueError(
+                        f"Binding-mask length mismatch for {protein_id}: "
+                        f"mask={len(binding_mask)}, sequence={len(seq_embedding)}"
+                    )
+                raw_mask = np.asarray(np.load(mask_path)).reshape(-1)
+                if not np.all(np.isin(raw_mask, [0, 1, False, True])):
+                    raise ValueError(
+                        f"Binding mask for {protein_id} must contain only 0/1 or boolean values."
+                    )
+                if not torch.all((binding_labels == 0) | (binding_labels == 1)):
+                    raise ValueError(
+                        f"Binding labels for {protein_id} must contain only 0/1 values."
+                    )
+                if not binding_mask.any():
+                    raise ValueError(
+                        f"Binding mask for {protein_id} contains no valid residues."
+                    )
+            else:
+                if mask_path.exists():
+                    raise ValueError(
+                        f"Found a binding mask without a binding-label file for {protein_id}."
+                    )
+                binding_labels = None
+                binding_mask = None
         else:
             binding_labels = None
+            binding_mask = None
         
         return {
             'protein_id': protein_id,
@@ -126,6 +153,7 @@ class ShardedNABPDataset(Dataset):
             'seq_embedding': seq_embedding,
             'label': torch.tensor(label, dtype=torch.long),
             'binding_labels': binding_labels,
+            'binding_mask': binding_mask,
             'sequence_length': len(seq_embedding),
             'metadata': self.metadata.get(protein_id, {})
         }
@@ -162,13 +190,14 @@ def collate_fn(batch):
     
     binding_labels = None
     binding_mask = None
-    if batch[0]['binding_labels'] is not None:
+    if any(item['binding_labels'] is not None for item in batch):
         binding_labels = torch.zeros(len(batch), max_len, dtype=torch.float32)
         binding_mask = torch.zeros(len(batch), max_len, dtype=torch.bool)
         for i, item in enumerate(batch):
-            L = item['binding_labels'].shape[0]
-            binding_labels[i, :L] = item['binding_labels']
-            binding_mask[i, :L] = True
+            if item['binding_labels'] is not None:
+                L = item['binding_labels'].shape[0]
+                binding_labels[i, :L] = item['binding_labels']
+                binding_mask[i, :L] = item['binding_mask']
     
     return {
         'protein_ids': [item['protein_id'] for item in batch],
@@ -261,7 +290,7 @@ class MetricsCalculator:
         binding_probs: Optional[np.ndarray],
         binding_mask: Optional[np.ndarray]
     ) -> Dict:
-        """Compute residue-level binding-site metrics on valid (non-padding) residues."""
+        """Compute residue-level metrics only on explicitly valid BioLiP-mapped residues."""
         if binding_labels is None or binding_probs is None or binding_mask is None:
             return {}
         
@@ -409,9 +438,14 @@ class Trainer:
             all_probas.extend(F.softmax(logits, dim=1).detach().cpu().numpy())
             
             if batch['binding_labels'] is not None and batch['binding_mask'] is not None:
-                all_binding_labels.append(batch['binding_labels'].detach().cpu().numpy())
-                all_binding_probs.append(binding_probs.squeeze(-1).detach().cpu().numpy())
-                all_binding_masks.append(batch['binding_mask'].detach().cpu().numpy())
+                valid_mask = batch['binding_mask']
+                all_binding_labels.append(
+                    batch['binding_labels'][valid_mask].detach().cpu().numpy()
+                )
+                all_binding_probs.append(
+                    binding_probs.squeeze(-1)[valid_mask].detach().cpu().numpy()
+                )
+                all_binding_masks.append(valid_mask.any(dim=1).detach().cpu().numpy())
             
             pbar.set_postfix({
                 'loss': f"{losses['total'].item():.4f}",
@@ -426,11 +460,18 @@ class Trainer:
         epoch_metrics['loss'] = total_loss / max(len(self.train_loader), 1)
         
         if all_binding_labels:
+            combined_labels = np.concatenate(all_binding_labels)
+            combined_probs = np.concatenate(all_binding_probs)
+            labelled_flags = np.concatenate(all_binding_masks)
             epoch_metrics.update(self.metrics_calc.compute_binding_metrics(
-                np.concatenate(all_binding_labels, axis=0),
-                np.concatenate(all_binding_probs, axis=0),
-                np.concatenate(all_binding_masks, axis=0)
+                combined_labels, combined_probs, np.ones(combined_labels.shape, dtype=bool)
             ))
+            labelled_count = int(labelled_flags.sum())
+            epoch_metrics['binding_labelled_proteins'] = labelled_count
+            epoch_metrics['binding_unlabelled_proteins'] = int(
+                len(self.train_loader.dataset) - labelled_count
+            )
+            epoch_metrics['binding_valid_residues'] = int(combined_labels.size)
         
         return epoch_metrics
     
@@ -473,9 +514,14 @@ class Trainer:
                 all_probas.extend(F.softmax(logits, dim=1).cpu().numpy())
                 
                 if batch['binding_labels'] is not None and batch['binding_mask'] is not None:
-                    all_binding_labels.append(batch['binding_labels'].cpu().numpy())
-                    all_binding_probs.append(binding_probs.squeeze(-1).cpu().numpy())
-                    all_binding_masks.append(batch['binding_mask'].cpu().numpy())
+                    valid_mask = batch['binding_mask']
+                    all_binding_labels.append(
+                        batch['binding_labels'][valid_mask].cpu().numpy()
+                    )
+                    all_binding_probs.append(
+                        binding_probs.squeeze(-1)[valid_mask].cpu().numpy()
+                    )
+                    all_binding_masks.append(valid_mask.any(dim=1).cpu().numpy())
         
         val_metrics = self.metrics_calc.compute_all_metrics(
             np.asarray(all_labels), np.asarray(all_preds), np.asarray(all_probas)
@@ -483,11 +529,18 @@ class Trainer:
         val_metrics['loss'] = total_loss / max(len(self.val_loader), 1)
         
         if all_binding_labels:
+            combined_labels = np.concatenate(all_binding_labels)
+            combined_probs = np.concatenate(all_binding_probs)
+            labelled_flags = np.concatenate(all_binding_masks)
             val_metrics.update(self.metrics_calc.compute_binding_metrics(
-                np.concatenate(all_binding_labels, axis=0),
-                np.concatenate(all_binding_probs, axis=0),
-                np.concatenate(all_binding_masks, axis=0)
+                combined_labels, combined_probs, np.ones(combined_labels.shape, dtype=bool)
             ))
+            labelled_count = int(labelled_flags.sum())
+            val_metrics['binding_labelled_proteins'] = labelled_count
+            val_metrics['binding_unlabelled_proteins'] = int(
+                len(self.val_loader.dataset) - labelled_count
+            )
+            val_metrics['binding_valid_residues'] = int(combined_labels.size)
         
         return val_metrics
     

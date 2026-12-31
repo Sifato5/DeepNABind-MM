@@ -201,7 +201,7 @@ def load_checkpoint(
     missing, unexpected = (
         model.load_state_dict(
             cleaned_state_dict,
-            strict=False
+            strict=True
         )
     )
 
@@ -283,85 +283,53 @@ def run_model(
 
     if isinstance(sample, dict):
 
-        model_inputs = {}
+        def get_value(keys):
+            for key in keys:
+                if key in sample and sample[key] is not None:
+                    return sample[key]
+            return None
 
-        possible_inputs = [
+        seq_embeddings = get_value([
+            "seq_embeddings",
             "seq_embedding",
             "sequence_embedding",
             "embedding",
             "esm_embedding",
+        ])
+        atomic_graph = get_value([
             "atomic_graph",
             "atom_graph",
+        ])
+        residue_graph = get_value([
             "residue_graph",
+        ])
+        motif_graph = get_value([
             "motif_graph",
             "sse_graph",
-            "structure_graph",
-        ]
+        ])
+        seq_lengths = get_value([
+            "seq_lengths",
+            "sequence_lengths",
+        ])
 
-        for key in possible_inputs:
-
-            if key in sample:
-                model_inputs[key] = sample[key]
-
-        try:
-
-            output = model(
-                **model_inputs
+        if seq_embeddings is None or atomic_graph is None or residue_graph is None:
+            raise KeyError(
+                "Sample must contain sequence embeddings, atomic_graph, and residue_graph."
             )
 
-        except TypeError:
+        model_inputs = {
+            "atomic_graph": atomic_graph,
+            "residue_graph": residue_graph,
+            "motif_graph": motif_graph,
+            "seq_embeddings": seq_embeddings,
+        }
 
-            seq_embedding = (
-                sample.get(
-                    "seq_embedding"
-                )
-                or sample.get(
-                    "sequence_embedding"
-                )
-                or sample.get(
-                    "embedding"
-                )
-                or sample.get(
-                    "esm_embedding"
-                )
-            )
+        if seq_lengths is not None:
+            model_inputs["seq_lengths"] = seq_lengths
 
-            atomic_graph = (
-                sample.get(
-                    "atomic_graph"
-                )
-                or sample.get(
-                    "atom_graph"
-                )
-            )
+        return model(**model_inputs)
 
-            residue_graph = (
-                sample.get(
-                    "residue_graph"
-                )
-            )
-
-            motif_graph = (
-                sample.get(
-                    "motif_graph"
-                )
-                or sample.get(
-                    "sse_graph"
-                )
-            )
-
-            output = model(
-                seq_embedding,
-                atomic_graph,
-                residue_graph,
-                motif_graph
-            )
-
-    else:
-
-        output = model(sample)
-
-    return output
+    return model(sample)
 
 
 def unpack_output(
@@ -372,58 +340,39 @@ def unpack_output(
     binding_probs = None
 
     if isinstance(output, dict):
+        for key in ("logits", "classification_logits", "class_logits"):
+            if output.get(key) is not None:
+                logits = output[key]
+                break
 
-        logits = (
-            output.get("logits")
-            or output.get(
-                "classification_logits"
-            )
-            or output.get(
-                "class_logits"
-            )
-        )
+        for key in ("binding_probs", "binding_probabilities"):
+            if output.get(key) is not None:
+                binding_probs = output[key]
+                break
 
-        binding_probs = (
-            output.get(
-                "binding_probs"
-            )
-            or output.get(
-                "binding_probabilities"
-            )
-        )
-
-        if (
-            binding_probs is None
-            and output.get(
-                "binding_logits"
-            ) is not None
-        ):
-
-            binding_probs = torch.sigmoid(
-                output["binding_logits"]
-            )
+        if binding_probs is None and output.get("binding_logits") is not None:
+            binding_probs = torch.sigmoid(output["binding_logits"])
 
     elif isinstance(output, (tuple, list)):
-
-        if len(output) >= 1:
+        if len(output) > 0:
             logits = output[0]
 
-        if len(output) >= 5:
-
+        if len(output) >= 6:
+            binding_probs = output[5]
+            if binding_probs is None and output[4] is not None:
+                binding_probs = torch.sigmoid(output[4])
+        elif len(output) == 5:
             binding_probs = output[4]
-
-            if binding_probs is None:
-                binding_probs = torch.sigmoid(
-                    output[3]
-                )
-
-        elif len(output) >= 4:
-
+        elif len(output) == 4:
             binding_probs = output[3]
 
     else:
-
         logits = output
+
+    if logits is None:
+        raise RuntimeError(
+            "Could not identify classification logits from model output."
+        )
 
     return logits, binding_probs
 
@@ -795,7 +744,7 @@ def main():
 
         wt_binding_at_site = np.nan
         mutant_binding_at_site = np.nan
-        delta_binding = np.nan
+        damage_score = np.nan
 
         if wt_binding is not None:
 
@@ -822,9 +771,9 @@ def main():
             )
         ):
 
-            delta_binding = (
-                mutant_binding_at_site
-                - wt_binding_at_site
+            damage_score = (
+                wt_binding_at_site
+                - mutant_binding_at_site
             )
 
         wt_class = (
@@ -915,8 +864,15 @@ def main():
             "Mutant_binding_probability":
                 mutant_binding_at_site,
 
-            "Delta_binding_probability":
-                delta_binding,
+            "DamageScore":
+                damage_score,
+
+            "binding_disrupting":
+                (
+                    int(damage_score > 0.30)
+                    if not np.isnan(damage_score)
+                    else np.nan
+                ),
 
             "WT_binding_predicted":
                 (

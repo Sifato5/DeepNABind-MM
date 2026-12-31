@@ -360,6 +360,8 @@ def assign_secondary_structures(structure_path: str) -> Tuple[np.ndarray, List[D
             current_segment = []
             current_sse_type = None
             current_sse_name = None
+            current_chain_id = None
+            chain_codes = {}
             
             for residue_key in dssp.keys():
                 dssp_data = dssp[residue_key]
@@ -378,15 +380,20 @@ def assign_secondary_structures(structure_path: str) -> Tuple[np.ndarray, List[D
                     sse_code = 2
                     sse_name = 'COIL'
                 
-                sse_labels.append(sse_code)
+                chain_id = residue_key[0][0]
+                if chain_id not in chain_codes:
+                    chain_codes[chain_id] = len(chain_codes)
                 
-                if sse_code == current_sse_type:
+                sse_labels.append(chain_codes[chain_id] * 3 + sse_code)
+                
+                if sse_code == current_sse_type and chain_id == current_chain_id:
                     current_segment.append(residue_key[1])
                 else:
                     if current_segment:
                         sse_segments.append({
                             'type': current_sse_type,
                             'name': current_sse_name,
+                            'chain_id': current_chain_id,
                             'residues': current_segment,
                             'start': current_segment[0],
                             'end': current_segment[-1],
@@ -395,11 +402,13 @@ def assign_secondary_structures(structure_path: str) -> Tuple[np.ndarray, List[D
                     current_segment = [residue_key[1]]
                     current_sse_type = sse_code
                     current_sse_name = sse_name
+                    current_chain_id = chain_id
             
             if current_segment:
                 sse_segments.append({
                     'type': current_sse_type,
                     'name': current_sse_name,
+                    'chain_id': current_chain_id,
                     'residues': current_segment,
                     'start': current_segment[0],
                     'end': current_segment[-1],
@@ -447,7 +456,8 @@ class HierarchicalGraphBuilder:
             motif_graph = self.build_motif_graph(
                 protein_data.get('ca_coords', np.array([])),
                 torch.tensor(sse_labels),
-                esm_embedding
+                esm_embedding,
+                sse_segments=sse_segments
             )
         else:
             motif_graph = None
@@ -474,21 +484,15 @@ class HierarchicalGraphBuilder:
         
         coords = torch.tensor(coords, dtype=torch.float)
         atom_types = torch.tensor(atom_types, dtype=torch.long)
-        
-        if len(coords) > 1000:
-            
-            edge_index = torch.empty(2, 0, dtype=torch.long)
-            edge_attr = torch.empty(0, 1)
+        dist = torch.cdist(coords, coords)
+        mask = (dist < self.atom_cutoff) & (dist > 1e-6)
+        edge_index = mask.nonzero(as_tuple=False).t().contiguous()
+
+        if edge_index.shape[1] > 0:
+            row, col = edge_index
+            edge_attr = dist[row, col].unsqueeze(1)
         else:
-            dist = torch.cdist(coords, coords)
-            mask = (dist < self.atom_cutoff) & (dist > 1e-6)
-            edge_index = mask.nonzero(as_tuple=False).t()
-            
-            if edge_index.shape[1] > 0:
-                row, col = edge_index
-                edge_attr = dist[row, col].unsqueeze(1)
-            else:
-                edge_attr = torch.empty(0, 1)
+            edge_attr = torch.empty(0, 1, dtype=dist.dtype)
         
         x = F.one_hot(atom_types, num_classes=37).float()
         
@@ -546,256 +550,34 @@ class HierarchicalGraphBuilder:
             edge_attr=edge_attr
         )
     
-    def build_motif_graph(self, ca_coords: np.ndarray, sse_labels: torch.Tensor, esm_embedding: torch.Tensor):
-       
+    def build_motif_graph(self, ca_coords: np.ndarray, sse_labels: torch.Tensor, esm_embedding: torch.Tensor, sse_segments=None):
+        """One motif node per contiguous SSE run; retain local residue membership."""
         from torch_geometric.data import Data
-        
-        if ca_coords is None or len(ca_coords) == 0 or len(sse_labels) == 0:
-            return None
-        
-        coords = torch.tensor(ca_coords, dtype=torch.float)
-        
-        unique_sse = torch.unique(sse_labels)
-        sse_coords = []
-        sse_features = []
-        residue_indices = []
-        
-        for sse_id in unique_sse:
-            mask = (sse_labels == sse_id)
-            if mask.sum() == 0:
-                continue
-            
-            avg_coord = coords[mask].mean(dim=0)
-            avg_feat = esm_embedding[mask].mean(dim=0)
-            
-            sse_coords.append(avg_coord)
-            sse_features.append(avg_feat)
-            residue_indices.append(mask.nonzero().squeeze())
-        
-        if not sse_coords:
-            return None
-        
-        sse_coords = torch.stack(sse_coords)
-        sse_features = torch.stack(sse_features)
-        n_sse = len(sse_coords)
-        
-        edge_index = []
-        edge_attr = []
-        
-        for i in range(n_sse):
-            for j in range(i+1, n_sse):
-                min_dist = float('inf')
-                
-                ri_indices = residue_indices[i]
-                rj_indices = residue_indices[j]
-                
-                if ri_indices.dim() == 0:
-                    ri_indices = ri_indices.unsqueeze(0)
-                if rj_indices.dim() == 0:
-                    rj_indices = rj_indices.unsqueeze(0)
-                
-                max_pairs = 100
-                if len(ri_indices) * len(rj_indices) > max_pairs:
-                    ri_indices = ri_indices[:max_pairs]
-                    rj_indices = rj_indices[:max_pairs]
-                
-                for ri in ri_indices:
-                    for rj in rj_indices:
-                        dist = torch.norm(coords[ri] - coords[rj])
-                        min_dist = min(min_dist, dist.item())
-                
-                if min_dist < self.sse_cutoff:
-                    edge_index.extend([[i, j], [j, i]])
-                    edge_attr.extend([min_dist, min_dist])
-        
-        if edge_index:
-            edge_index = torch.tensor(edge_index).t()
-            edge_attr = torch.tensor(edge_attr).unsqueeze(1).float()
-        else:
-            edge_index = torch.empty(2, 0, dtype=torch.long)
-            edge_attr = torch.empty(0, 1)
-        
-        return Data(
-            x=sse_features,
-            pos=sse_coords,
-            edge_index=edge_index,
-            edge_attr=edge_attr
-        )
-
-def build_graphs_sharded(
-    proteins: List[Dict],
-    structures: Dict[str, Dict],
-    embedding_loader: ShardedEmbeddingLoader,
-    graph_builder: HierarchicalGraphBuilder,
-    output_dir: Path,
-    batch_size: int = 10,
-    shard_size: int = 500
-) -> Dict:
-   
-    shards_dir = output_dir / 'graph_shards'
-    shards_dir.mkdir(exist_ok=True)
-    
-    checkpoint_dir = output_dir / 'graph_checkpoints'
-    checkpoint_dir.mkdir(exist_ok=True)
-    
-    existing_shards = sorted(shards_dir.glob('graph_shard_*.pt'))
-    processed_ids = set()
-    
-    print("\nLoading existing shards...")
-    for shard_file in existing_shards:
-        try:
-            shard_data = torch.load(shard_file, map_location='cpu')
-            processed_ids.update(shard_data.keys())
-            print(f"   Loaded {shard_file.name}: {len(shard_data)} proteins")
-        except Exception as e:
-            print(f"   Error loading {shard_file.name}: {e}")
-    
-    print(f"\n  Total proteins already processed: {len(processed_ids)}")
-    
-    proteins_to_process = [p for p in proteins if p['uniprot_id'] not in processed_ids]
-    print(f"  Remaining to process: {len(proteins_to_process)}")
-    
-    if not proteins_to_process:
-        print("\n   All proteins already processed!")
-       
-        create_shard_manifest(shards_dir, output_dir)
-        return {}
-    
-    current_shard = {}
-    current_shard_idx = len(existing_shards)
-    total_processed = len(processed_ids)
-    failed_proteins_global = set()
-    
-    num_batches = (len(proteins_to_process) + batch_size - 1) // batch_size
-    
-    for batch_idx in range(num_batches):
-       
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        
-        start_idx = batch_idx * batch_size
-        end_idx = min((batch_idx + 1) * batch_size, len(proteins_to_process))
-        batch_proteins = proteins_to_process[start_idx:end_idx]
-        
-        print(f"\n  Processing batch {batch_idx + 1}/{num_batches} "
-              f"({len(batch_proteins)} proteins)...")
-        
-        batch_protein_ids = [p['uniprot_id'] for p in batch_proteins]
-        batch_embeddings = embedding_loader.get_embeddings_batch(batch_protein_ids)
-        
-        batch_success = 0
-        batch_failed = 0
-        
-        for protein in tqdm(batch_proteins, desc=f"Batch {batch_idx + 1}"):
-            uniprot_id = protein['uniprot_id']
-            
-            if uniprot_id in failed_proteins_global:
-                continue
-            
-            struct = structures.get(uniprot_id)
-            emb = batch_embeddings.get(uniprot_id)
-            
-            if struct is None or emb is None:
-                failed_proteins_global.add(uniprot_id)
-                batch_failed += 1
-                continue
-            
-            try:
-                
-                protein_graphs = graph_builder.build_graphs(struct, emb)
-                
-                if protein_graphs['residue'] is not None:
-                    current_shard[uniprot_id] = {
-                        'protein': protein,
-                        'structure': struct,
-                        'embedding': emb,
-                        'graphs': protein_graphs,
-                        'label': protein['label'],
-                        'dna_binding_type': protein.get('dna_binding_type', None)
-                    }
-                    batch_success += 1
-                    
-            except Exception as e:
-                failed_proteins_global.add(uniprot_id)
-                batch_failed += 1
-                print(f"\n     Skipping {uniprot_id}: {str(e)[:80]}")
-                
-                failed_log = output_dir / 'failed_proteins.txt'
-                with open(failed_log, 'a') as f:
-                    f.write(f"{uniprot_id}\t{str(e)}\n")
-                
-                continue
-        
-        if len(current_shard) >= shard_size:
-            shard_file = shards_dir / f'graph_shard_{current_shard_idx:04d}.pt'
-            temp_file = shards_dir / f'graph_shard_{current_shard_idx:04d}.tmp'
-            
-            torch.save(current_shard, temp_file)
-            temp_file.rename(shard_file)
-            
-            print(f"\n   Saved shard {current_shard_idx}: {shard_file.name} ({len(current_shard)} proteins)")
-            
-            total_processed += len(current_shard)
-            current_shard = {}
-            current_shard_idx += 1
-            
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        
-        print(f"    Batch results: {batch_success} success, {batch_failed} failed")
-        print(f"    Current shard: {len(current_shard)}/{shard_size} proteins")
-        print(f"    Total processed: {total_processed}")
-    
-    if current_shard:
-        shard_file = shards_dir / f'graph_shard_{current_shard_idx:04d}.pt'
-        temp_file = shards_dir / f'graph_shard_{current_shard_idx:04d}.tmp'
-        
-        torch.save(current_shard, temp_file)
-        temp_file.rename(shard_file)
-        
-        print(f"\n   Saved final shard {current_shard_idx}: {shard_file.name} ({len(current_shard)} proteins)")
-        total_processed += len(current_shard)
-    
-    create_shard_manifest(shards_dir, output_dir)
-    return {}
-
-
-def create_shard_manifest(shards_dir: Path, output_dir: Path):
-    
-    import json
-    
-    manifest = {
-        'shards': [],
-        'total_proteins': 0,
-        'shard_size': None
-    }
-    
-    shard_files = sorted(shards_dir.glob('graph_shard_*.pt'))
-    
-    for shard_file in shard_files:
-        try:
-            data = torch.load(shard_file, map_location='cpu')
-            protein_ids = list(data.keys())
-            manifest['shards'].append({
-                'file': str(shard_file.name),
-                'path': str(shard_file),
-                'protein_count': len(protein_ids),
-                'proteins': protein_ids
-            })
-            manifest['total_proteins'] += len(protein_ids)
-            if manifest['shard_size'] is None:
-                manifest['shard_size'] = len(protein_ids)
-        except Exception as e:
-            print(f"   Warning: Could not read {shard_file.name}: {e}")
-    
-    manifest_file = output_dir / 'shard_manifest.json'
-    with open(manifest_file, 'w') as f:
-        json.dump(manifest, f, indent=2)
-    
-    print(f"\n   Created manifest: {manifest_file}")
-    print(f"    Total shards: {len(manifest['shards'])}, Total proteins: {manifest['total_proteins']}")
+        if ca_coords is None or len(ca_coords)==0 or len(sse_labels)==0: return None
+        coords=torch.as_tensor(ca_coords,dtype=torch.float32); labels=torch.as_tensor(sse_labels,dtype=torch.long).view(-1)
+        n=min(len(coords),len(labels),int(esm_embedding.shape[0])); coords,labels,emb=coords[:n],labels[:n],esm_embedding[:n].float()
+        runs=[]; begin=0
+        for i in range(1,n+1):
+            if i==n or labels[i].item()!=labels[begin].item():
+                ids=torch.arange(begin,i,dtype=torch.long)
+                runs.append({'type':int(labels[begin]) % 3,'ids':ids,'start':begin,'end':i-1,'length':i-begin}); begin=i
+        if not runs: return None
+        sx=torch.stack([emb[r['ids']].mean(0) for r in runs]); sp=torch.stack([coords[r['ids']].mean(0) for r in runs])
+        edges=[]; attrs=[]
+        for i in range(len(runs)):
+            for j in range(i+1,len(runs)):
+                d=torch.cdist(coords[runs[i]['ids']],coords[runs[j]['ids']]).min().item()
+                if d<self.sse_cutoff: edges.extend([[i,j],[j,i]]); attrs.extend([d,d])
+        ei=torch.tensor(edges,dtype=torch.long).t().contiguous() if edges else torch.empty((2,0),dtype=torch.long)
+        ea=torch.tensor(attrs,dtype=torch.float32).view(-1,1) if attrs else torch.empty((0,1),dtype=torch.float32)
+        data=Data(x=sx,pos=sp,edge_index=ei,edge_attr=ea)
+        data.segment_type=torch.tensor([r['type'] for r in runs],dtype=torch.long)
+        data.segment_start=torch.tensor([r['start'] for r in runs],dtype=torch.long)
+        data.segment_end=torch.tensor([r['end'] for r in runs],dtype=torch.long)
+        data.segment_length=torch.tensor([r['length'] for r in runs],dtype=torch.long)
+        data.segment_residue_members=torch.cat([r['ids'] for r in runs])
+        data.segment_residue_ptr=torch.tensor([0]+list(np.cumsum([r['length'] for r in runs])),dtype=torch.long)
+        return data
 
 class LocalNABPDatasetBuilder:
     

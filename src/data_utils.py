@@ -474,21 +474,15 @@ class HierarchicalGraphBuilder:
         
         coords = torch.tensor(coords, dtype=torch.float)
         atom_types = torch.tensor(atom_types, dtype=torch.long)
-        
-        if len(coords) > 1000:
-            
-            edge_index = torch.empty(2, 0, dtype=torch.long)
-            edge_attr = torch.empty(0, 1)
+        dist = torch.cdist(coords, coords)
+        mask = (dist < self.atom_cutoff) & (dist > 1e-6)
+        edge_index = mask.nonzero(as_tuple=False).t().contiguous()
+
+        if edge_index.shape[1] > 0:
+            row, col = edge_index
+            edge_attr = dist[row, col].unsqueeze(1)
         else:
-            dist = torch.cdist(coords, coords)
-            mask = (dist < self.atom_cutoff) & (dist > 1e-6)
-            edge_index = mask.nonzero(as_tuple=False).t()
-            
-            if edge_index.shape[1] > 0:
-                row, col = edge_index
-                edge_attr = dist[row, col].unsqueeze(1)
-            else:
-                edge_attr = torch.empty(0, 1)
+            edge_attr = torch.empty(0, 1, dtype=dist.dtype)
         
         x = F.one_hot(atom_types, num_classes=37).float()
         
