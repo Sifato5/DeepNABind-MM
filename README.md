@@ -44,7 +44,6 @@ DeepNABind-MM/
 │   ├── cross_validate.py
 │   ├── evaluate.py
 │   │
-│   ├── data_utils.py
 │   ├── final_data_sharded.py
 │   ├── embeddings.py
 │   │
@@ -89,12 +88,6 @@ Install dependencies:
 
 ```bash
 pip install -r requirements.txt
-```
-
-or:
-
-```bash
-pip install -e .
 ```
 
 A CUDA-enabled PyTorch installation is recommended. 
