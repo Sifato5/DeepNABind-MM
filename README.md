@@ -59,7 +59,9 @@ DeepNABind-MM/
 │   ├── embeddings/
 │   ├── structures/
 │   ├── graphs/
-│   └── binding_labels/
+│   ├── binding_labels/
+│   ├── proteome_samples/
+│   └── mutation_samples/
 │
 ├── checkpoints/
 │
@@ -120,13 +122,13 @@ Training-ready dataset
 The main preprocessing scripts are:
 
 ```bash
-python embeddings.py
+python src/embeddings.py
 ```
 
 and:
 
 ```bash
-python final_data_sharded.py
+python src/final_data_sharded.py
 ```
 
 The preprocessing pipeline generates:
@@ -146,7 +148,7 @@ The preprocessing pipeline generates:
 Generate residue-level ESM-2 embeddings using:
 
 ```bash
-python embeddings.py \
+python src/embeddings.py \
     --data_dir data/raw \
     --output_dir data/embeddings \
     --device cuda
@@ -212,13 +214,13 @@ Each `.npy` file must contain a residue-level binary vector with exactly the sam
 Train the model using:
 
 ```bash
-python train.py
+python src/train.py
 ```
 
 For cross-validation:
 
 ```bash
-python cross_validate.py
+python src/cross_validate.py
 ```
 
 The training procedure supports:
@@ -242,7 +244,7 @@ checkpoints/
 Evaluate a trained model using:
 
 ```bash
-python evaluate.py
+python src/evaluate.py
 ```
 
 Protein-level evaluation includes:
@@ -269,7 +271,9 @@ Padding residues must be excluded from binding-site loss and evaluation.
 
 ## 10. Proteome-Wide Prediction
 
-Use:
+DeepNABind-MM supports proteome-wide inference for protein classification and residue-level nucleic-acid-binding site prediction using a trained model checkpoint.
+
+Run the following command:
 
 ```bash
 python src/inference/predict_proteome.py \
@@ -279,6 +283,7 @@ python src/inference/predict_proteome.py \
     --output_dir results/proteome \
     --device cuda
 ```
+Note: Preprocessed protein samples must be generated before running inference. Each sample must be compatible with the input format expected by DeepNABind-MM.
 
 The output contains:
 
@@ -302,7 +307,7 @@ predicted class
 
 ## 11. Mutation Analysis
 
-Mutation analysis compares a wild-type protein with its mutant using the **same trained DeepNABind-MM model**.
+Mutation analysis compares a wild-type protein with its mutant using the same trained DeepNABind-MM model.
 
 Mutation input:
 
@@ -324,6 +329,7 @@ python src/inference/predict_mutations.py \
     --output_dir results/mutations \
     --device cuda
 ```
+Note: Preprocessed wild-type and mutant protein samples must be available in the specified sample directory. Mutant samples should be generated using the corresponding mutated sequences and compatible structural representations before running inference.
 
 The output reports:
 
