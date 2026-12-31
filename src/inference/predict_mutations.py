@@ -61,8 +61,23 @@ def load_fasta(fasta_file):
 
 def load_mutations(mutation_file):
 
+    mutation_file = Path(mutation_file)
+    separator = "\t" if mutation_file.suffix.lower() == ".tsv" else ","
+
     mutations = pd.read_csv(
-        mutation_file
+        mutation_file,
+        sep=separator
+    )
+
+    column_mapping = {
+        "UniProt_Accession": "protein_id",
+        "AA_Position": "position",
+        "WT_AA_1letter": "wild_type",
+        "Mutant_AA_1letter": "mutant",
+    }
+
+    mutations = mutations.rename(
+        columns=column_mapping
     )
 
     required_columns = {
@@ -72,10 +87,7 @@ def load_mutations(mutation_file):
         "mutant",
     }
 
-    missing = (
-        required_columns -
-        set(mutations.columns)
-    )
+    missing = required_columns - set(mutations.columns)
 
     if missing:
         raise ValueError(
@@ -83,9 +95,17 @@ def load_mutations(mutation_file):
             + ", ".join(sorted(missing))
         )
 
+    mutations["protein_id"] = (
+        mutations["protein_id"]
+        .astype(str)
+        .str.strip()
+    )
+
     mutations["position"] = (
-        mutations["position"]
-        .astype(int)
+        pd.to_numeric(
+            mutations["position"],
+            errors="raise"
+        ).astype(int)
     )
 
     mutations["wild_type"] = (
@@ -103,7 +123,6 @@ def load_mutations(mutation_file):
     )
 
     return mutations
-
 
 def apply_mutation(
     sequence,

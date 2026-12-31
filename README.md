@@ -272,8 +272,8 @@ Padding residues must be excluded from binding-site loss and evaluation.
 Use:
 
 ```bash
-python predict_proteome.py \
-    --fasta human_proteome.fasta \
+python src/inference/predict_proteome.py \
+    --fasta data/raw/human_proteome.fasta \
     --sample_dir data/proteome_samples \
     --checkpoint checkpoints/best_model.pt \
     --output_dir results/proteome \
@@ -316,9 +316,9 @@ P67890,87,G,D
 Run:
 
 ```bash
-python predict_mutations.py \
-    --fasta human_proteome.fasta \
-    --ClinVar_UniProt_VALIDATED_only.tsv \
+python src/inference/predict_mutations.py \
+    --fasta data/raw/human_proteome.fasta \
+    --mutations data/raw/ClinVar_UniProt_VALIDATED_Final.tsv \
     --sample_dir data/mutation_samples \
     --checkpoint checkpoints/best_model.pt \
     --output_dir results/mutations \
@@ -335,6 +335,8 @@ The output reports:
 * WT binding probability
 * Mutant binding probability
 * Δ binding probability
+* DeepNABind-MM DamageScore
+* Binding-disruption status
 
 ---
 
