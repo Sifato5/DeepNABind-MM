@@ -35,7 +35,6 @@ The model classifies proteins into:
 DeepNABind-MM/
 │
 ├── README.md
-├── LICENSE
 ├── requirements.txt
 ├── environment.yml
 │
