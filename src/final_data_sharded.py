@@ -953,32 +953,5 @@ def main():
 
 
 if __name__ == "__main__":
-   
-    required_packages = [
-        "torch",
-        "biopython",
-        "fair-esm",
-        "tqdm",
-        "scikit-learn"
-    ]
-    
-    import subprocess
-    import sys
-    
-    for package in required_packages:
-        try:
-            if package == "fair-esm":
-                __import__("esm")
-            else:
-                __import__(package.replace("-", "_"))
-        except ImportError:
-            print(f"Installing {package}...")
-            subprocess.check_call([sys.executable, "-m", "pip", "install", package])
-    
-    try:
-        import torch_geometric
-    except ImportError:
-        print("Installing torch-geometric...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "torch-geometric"])
     
     main()
