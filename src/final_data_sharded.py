@@ -579,6 +579,125 @@ class HierarchicalGraphBuilder:
         data.segment_residue_ptr=torch.tensor([0]+list(np.cumsum([r['length'] for r in runs])),dtype=torch.long)
         return data
 
+def build_graphs_sharded(
+    proteins: List[Dict],
+    structures: Dict[str, Dict],
+    embedding_loader: ShardedEmbeddingLoader,
+    graph_builder: HierarchicalGraphBuilder,
+    output_dir: Union[str, Path],
+    batch_size: int = 10,
+    shard_size: int = 500
+) -> Dict:
+    output_dir = Path(output_dir)
+    graph_dir = output_dir / "graph_shards"
+    graph_dir.mkdir(parents=True, exist_ok=True)
+
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1")
+    if shard_size < 1:
+        raise ValueError("shard_size must be at least 1")
+
+    manifest = {"total_proteins": 0, "shards": []}
+    current_shard = {}
+    shard_index = 0
+    skipped_no_structure = 0
+    skipped_no_embedding = 0
+    failed_graphs = 0
+
+    def save_shard():
+        nonlocal current_shard, shard_index
+        if not current_shard:
+            return
+
+        shard_name = f"graph_shard_{shard_index:04d}.pt"
+        shard_path = graph_dir / shard_name
+        temporary_path = graph_dir / f".{shard_name}.tmp"
+        torch.save(current_shard, temporary_path)
+        os.replace(temporary_path, shard_path)
+
+        protein_ids = list(current_shard.keys())
+        manifest["shards"].append({"file": shard_name, "proteins": protein_ids})
+        manifest["total_proteins"] += len(protein_ids)
+
+        print(f"Saved {shard_name}: {len(protein_ids)} proteins")
+        current_shard = {}
+        shard_index += 1
+
+    for start in tqdm(range(0, len(proteins), batch_size), desc="Building graph shards"):
+        batch = proteins[start:start + batch_size]
+        batch_ids = [protein["uniprot_id"] for protein in batch]
+        batch_embeddings = embedding_loader.get_embeddings_batch(batch_ids)
+
+        for protein in batch:
+            protein_id = protein["uniprot_id"]
+            structure_data = structures.get(protein_id)
+            if structure_data is None:
+                skipped_no_structure += 1
+                continue
+
+            embedding = batch_embeddings.get(protein_id)
+            if embedding is None:
+                skipped_no_embedding += 1
+                continue
+
+            try:
+                if torch.is_tensor(embedding):
+                    embedding = embedding.detach().cpu().float()
+                else:
+                    embedding = torch.as_tensor(np.asarray(embedding), dtype=torch.float32)
+
+                if embedding.ndim != 2 or embedding.shape[0] == 0 or embedding.shape[1] == 0:
+                    skipped_no_embedding += 1
+                    continue
+
+                graph_input = dict(structure_data)
+                graph_input["file_path"] = structure_data.get(
+                    "file_path", protein.get("structure_file")
+                )
+                if not graph_input["file_path"]:
+                    failed_graphs += 1
+                    print(f"Missing structure file path for {protein_id}")
+                    continue
+
+                protein_graphs = graph_builder.build_graphs(graph_input, embedding)
+                if protein_graphs is None or protein_graphs.get("residue") is None:
+                    failed_graphs += 1
+                    print(f"Residue graph construction failed for {protein_id}")
+                    continue
+
+                label = torch.tensor(int(protein["label"]), dtype=torch.long)
+                current_shard[protein_id] = {
+                    "graphs": protein_graphs,
+                    "label": label
+                }
+
+                if len(current_shard) >= shard_size:
+                    save_shard()
+
+            except Exception as exc:
+                failed_graphs += 1
+                print(f"Graph construction failed for {protein_id}: {exc}")
+
+    save_shard()
+
+    manifest_path = output_dir / "shard_manifest.json"
+    temporary_manifest = output_dir / ".shard_manifest.json.tmp"
+    with open(temporary_manifest, "w") as handle:
+        json.dump(manifest, handle, indent=2)
+    os.replace(temporary_manifest, manifest_path)
+
+    print("\nGRAPH SHARDING SUMMARY")
+    print(f"Input proteins: {len(proteins)}")
+    print(f"Saved proteins: {manifest['total_proteins']}")
+    print(f"Skipped without structure: {skipped_no_structure}")
+    print(f"Skipped without embedding: {skipped_no_embedding}")
+    print(f"Graph construction failures: {failed_graphs}")
+    print(f"Number of shards: {len(manifest['shards'])}")
+    print(f"Manifest: {manifest_path}")
+
+    return manifest
+
+
 class LocalNABPDatasetBuilder:
     
     def __init__(self, 
